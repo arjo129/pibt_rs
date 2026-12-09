@@ -3,7 +3,9 @@ use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub mod external_tracks_pibt;
+pub mod lacam;
 pub use external_tracks_pibt::PiBTWithExternalTracks;
+pub use lacam::{DistanceMetric, LaCAMOverNavGraph, LaCAMSolution, WeightedDistanceMatrix};
 
 /// Geometry utility: computes the centroid of a 2D polygon from its vertices.
 /// Uses the standard polygon signed area formula; falls back to the vertex average
