@@ -24,7 +24,9 @@ async fn main() {
     ];
 
     let mut solver = PIBTOverNavGraph::init(nav.clone());
-    let trajectories = solver.solve(starts, ends.clone(), 50);
+    let trajectories = solver
+        .solve(starts, ends.clone(), 50)
+        .expect("start/goal points should map to nav polygons");
 
     let agent_colors = [
         Color::new(0.95, 0.30, 0.30, 1.0), // Red

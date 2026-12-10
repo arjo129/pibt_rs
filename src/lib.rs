@@ -1,11 +1,47 @@
 use ::rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+#[cfg(feature = "viz")]
 use macroquad::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 pub mod external_tracks_pibt;
 pub mod lacam;
 pub use external_tracks_pibt::PiBTWithExternalTracks;
 pub use lacam::{DistanceMetric, LaCAMOverNavGraph, LaCAMSolution, WeightedDistanceMatrix};
+
+/// Error returned when mapping continuous `(x, y)` coordinates to `NavGraph` polygon IDs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LookupError {
+    /// Start position for `agent` did not fall inside (or within snap distance of) any polygon.
+    StartOutOfBounds { agent: usize, position: (f32, f32) },
+    /// Goal position for `agent` did not fall inside (or within snap distance of) any polygon.
+    GoalOutOfBounds { agent: usize, position: (f32, f32) },
+    /// Number of starts does not match number of goals.
+    MismatchedAgentCount { starts: usize, ends: usize },
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartOutOfBounds { agent, position } => write!(
+                f,
+                "agent {agent} start position ({:.3}, {:.3}) is outside all polygons",
+                position.0, position.1
+            ),
+            Self::GoalOutOfBounds { agent, position } => write!(
+                f,
+                "agent {agent} goal position ({:.3}, {:.3}) is outside all polygons",
+                position.0, position.1
+            ),
+            Self::MismatchedAgentCount { starts, ends } => write!(
+                f,
+                "mismatched agent count: {starts} starts vs {ends} goals"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LookupError {}
 
 /// Geometry utility: computes the centroid of a 2D polygon from its vertices.
 /// Uses the standard polygon signed area formula; falls back to the vertex average
@@ -291,10 +327,12 @@ impl Polygon {
         min_d_sq.sqrt()
     }
 
+    #[cfg(feature = "viz")]
     pub fn draw(&self) {
         self.draw_styled(RED, 1.0);
     }
 
+    #[cfg(feature = "viz")]
     pub fn draw_styled(&self, color: Color, thickness: f32) {
         for i in 0..self.draw_index.len().saturating_sub(1) {
             let start = self.vertices[self.draw_index[i]];
@@ -303,6 +341,7 @@ impl Polygon {
         }
     }
 
+    #[cfg(feature = "viz")]
     pub fn draw_filled(&self, color: Color) {
         let b = self.boundary_vertices();
         if b.len() < 3 {
@@ -333,6 +372,13 @@ impl GuidePreference {
             Self::BACKWARD => Self::FORWARD,
             Self::NONE => Self::NONE,
         }
+    }
+
+    /// Returns `true` if traversing an edge in this direction is permitted
+    /// (`FORWARD` or `NONE`); returns `false` for `BACKWARD`.
+    #[inline]
+    pub fn is_traversable(&self) -> bool {
+        !matches!(self, Self::BACKWARD)
     }
 }
 
@@ -450,6 +496,33 @@ impl NavGraph {
         self.polygons.iter().position(|p| p.contains_point((x, y)))
     }
 
+    /// Finds the polygon whose boundary is closest to `(x, y)` within `max_distance`.
+    /// Returns immediately if a polygon strictly contains `(x, y)`.
+    pub fn find_nearest_node(&self, x: f32, y: f32, max_distance: f32) -> Option<usize> {
+        if self.polygons.is_empty() || max_distance < 0.0 {
+            return None;
+        }
+        let mut best_id = None;
+        let mut best_dist = max_distance;
+        for (id, poly) in self.polygons.iter().enumerate() {
+            if poly.contains_point((x, y)) {
+                return Some(id);
+            }
+            let ((min_x, min_y), (max_x, max_y)) = poly.aabb();
+            let dx = (min_x - x).max(0.0).max(x - max_x);
+            let dy = (min_y - y).max(0.0).max(y - max_y);
+            if dx.hypot(dy) > best_dist {
+                continue;
+            }
+            let dist = poly.distance_to_boundary((x, y));
+            if dist <= best_dist {
+                best_dist = dist;
+                best_id = Some(id);
+            }
+        }
+        best_id
+    }
+
     /// Removes the polygon containing world point `(x, y)` and all its incident edges.
     pub fn remove_node_at(&mut self, x: f32, y: f32) -> Option<Polygon> {
         let node_id = self.find_node_at(x, y)?;
@@ -500,10 +573,12 @@ impl NavGraph {
         PolygonBitmapGrid::from_nav_graph(self, resolution)
     }
 
+    #[cfg(feature = "viz")]
     pub fn draw(&self) {
         self.draw_styled(RED, 1.0, false);
     }
 
+    #[cfg(feature = "viz")]
     pub fn draw_styled(&self, wire_color: Color, thickness: f32, draw_connections: bool) {
         if draw_connections {
             for (u, neighbors) in self.connections.iter().enumerate() {
@@ -739,12 +814,32 @@ impl PolygonBitmapGrid {
         }
     }
 
+    /// Looks up the polygon containing `(x, y)` in O(1) via the bitmap grid, falling back
+    /// to the nearest polygon within `max_snap_distance` (measured to polygon boundary)
+    /// when `(x, y)` lies slightly outside due to localization noise or boundary drift.
+    pub fn get_polygon_at_or_nearest(
+        &self,
+        x: f32,
+        y: f32,
+        nav: &NavGraph,
+        max_snap_distance: f32,
+    ) -> Option<usize> {
+        if let Some(id) = self.get_polygon_at(x, y, nav) {
+            return Some(id);
+        }
+        if max_snap_distance <= 0.0 {
+            return None;
+        }
+        nav.find_nearest_node(x, y, max_snap_distance)
+    }
+
     /// Core reverse mapping: goes from a specific polygon ID back to its (x, y) centroid.
     pub fn polygon_to_point(&self, nav: &NavGraph, polygon_id: usize) -> Option<(f32, f32)> {
         nav.polygon_centroid(polygon_id)
     }
 
     /// Draws wireframe grid lines of the bitmap raster cells.
+    #[cfg(feature = "viz")]
     pub fn draw_debug_grid(&self, color: Color) {
         if self.width == 0 || self.height == 0 {
             return;
@@ -763,6 +858,7 @@ impl PolygonBitmapGrid {
     }
 
     /// Fills a specific raster cell with color.
+    #[cfg(feature = "viz")]
     pub fn draw_cell(&self, gx: usize, gy: usize, fill_color: Color) {
         if gx < self.width && gy < self.height {
             let x = self.origin.0 + gx as f32 * self.resolution;
@@ -976,6 +1072,8 @@ pub struct PIBTOverNavGraph {
     pub q: Vec<Vec<Option<usize>>>,
     // TODO(arjoc): Only compute distance matrix for agents
     pub distance_matrix: DistanceMatrix,
+    pub bitmap: PolygonBitmapGrid,
+    pub snap_distance: f32,
     rng: StdRng,
     // TODO(arjoc): Remove this
     ends: Vec<usize>,
@@ -985,17 +1083,35 @@ pub struct PIBTOverNavGraph {
 
 impl PIBTOverNavGraph {
     pub fn init(nav_graph: NavGraph) -> Self {
+        Self::init_with_bitmap_resolution(nav_graph, 1.0)
+    }
+
+    pub fn init_with_bitmap_resolution(nav_graph: NavGraph, bitmap_resolution: f32) -> Self {
         let distance_matrix = DistanceMatrix::from(&nav_graph);
+        let bitmap = nav_graph.build_bitmap_grid(bitmap_resolution);
         let nav_graph_len = nav_graph.polygons.len();
         Self {
             nav_graph,
             distance_matrix,
+            bitmap,
+            snap_distance: 0.5,
             q: vec![],
             rng: StdRng::seed_from_u64(42),
             ends: vec![], //hacky remove this once we fix the Distance Matrix API
             occupied_now: vec![None; nav_graph_len],
             occupied_nxt: vec![None; nav_graph_len],
         }
+    }
+
+    /// Configures the maximum distance to snap out-of-bounds start/goal coordinates
+    /// to the nearest polygon boundary (set to `0.0` to disable snapping).
+    pub fn set_snap_distance(&mut self, max_distance: f32) {
+        self.snap_distance = max_distance.max(0.0);
+    }
+
+    /// Rebuilds the cached `PolygonBitmapGrid` at the given resolution.
+    pub fn set_bitmap_resolution(&mut self, resolution: f32) {
+        self.bitmap = self.nav_graph.build_bitmap_grid(resolution);
     }
 
     fn pibt(&mut self, agent: usize, time: usize) -> bool {
@@ -1080,40 +1196,57 @@ impl PIBTOverNavGraph {
         starts: Vec<(f32, f32)>,
         ends: Vec<(f32, f32)>,
         max_time: usize,
-    ) -> Vec<Vec<(f32, f32)>> {
+    ) -> Result<Vec<Vec<(f32, f32)>>, LookupError> {
+        if starts.len() != ends.len() {
+            return Err(LookupError::MismatchedAgentCount {
+                starts: starts.len(),
+                ends: ends.len(),
+            });
+        }
+
         let mut agents: Vec<_> = (0..starts.len()).collect();
         let mut final_trajectory = vec![];
 
-        let bitmap = self.nav_graph.build_bitmap_grid(1.0);
-
-        let initial_position: Vec<_> = starts
-            .iter()
-            .map(|(x, y)| bitmap.get_polygon_at(*x, *y, &self.nav_graph))
-            .collect();
-        let final_position: Vec<_> = ends
-            .iter()
-            .map(|(x, y)| bitmap.get_polygon_at(*x, *y, &self.nav_graph))
-            .collect();
-
-        // TODO(arjoc): return an error
-        self.ends = final_position.iter().map(|p| p.unwrap()).collect();
-
-        for (agent, node) in initial_position.iter().enumerate() {
-            let Some(node) = node else {
-                continue;
-            };
-            self.occupied_now[*node] = Some(agent);
+        let mut initial_position = Vec::with_capacity(starts.len());
+        for (agent, &(x, y)) in starts.iter().enumerate() {
+            let poly = self
+                .bitmap
+                .get_polygon_at_or_nearest(x, y, &self.nav_graph, self.snap_distance)
+                .ok_or(LookupError::StartOutOfBounds {
+                    agent,
+                    position: (x, y),
+                })?;
+            initial_position.push(poly);
         }
 
-        self.q.push(initial_position.clone());
+        let mut final_position = Vec::with_capacity(ends.len());
+        for (agent, &(x, y)) in ends.iter().enumerate() {
+            let poly = self
+                .bitmap
+                .get_polygon_at_or_nearest(x, y, &self.nav_graph, self.snap_distance)
+                .ok_or(LookupError::GoalOutOfBounds {
+                    agent,
+                    position: (x, y),
+                })?;
+            final_position.push(poly);
+        }
+
+        self.ends = final_position.clone();
+        self.q.clear();
+        self.occupied_now.fill(None);
+        self.occupied_nxt.fill(None);
+
+        for (agent, &node) in initial_position.iter().enumerate() {
+            self.occupied_now[node] = Some(agent);
+        }
+
+        self.q
+            .push(initial_position.iter().copied().map(Some).collect());
         self.q
             .extend((1..max_time).map(|_| vec![None; agents.len()]));
 
         let mut priorities: Vec<_> = (0..starts.len())
-            .map(|agent| {
-                self.distance_matrix.matrix[initial_position[agent].unwrap()]
-                    [final_position[agent].unwrap()]
-            })
+            .map(|agent| self.distance_matrix.matrix[initial_position[agent]][final_position[agent]])
             .collect();
         for t in 1..max_time - 1 {
             agents.sort_by(|p, q| priorities[*q].cmp(&priorities[*p]));
@@ -1155,7 +1288,7 @@ impl PIBTOverNavGraph {
             }
         }
 
-        final_trajectory
+        Ok(final_trajectory)
     }
 }
 
@@ -1497,7 +1630,9 @@ mod tests {
         ];
 
         let mut solver = PIBTOverNavGraph::init(nav.clone());
-        let trajectories = solver.solve(starts.clone(), ends.clone(), 50);
+        let trajectories = solver
+            .solve(starts.clone(), ends.clone(), 50)
+            .expect("all centroids should resolve to polygons");
         assert!(
             !trajectories.is_empty(),
             "PIBT should find a valid trajectory on the highway topology"
@@ -1599,10 +1734,56 @@ mod tests {
         nav_with_hole.remove_node(4);
 
         let mut solver = PIBTOverNavGraph::init(nav_with_hole);
-        let traj = solver.solve(vec![start_pt], vec![end_pt], 20);
+        let traj = solver
+            .solve(vec![start_pt], vec![end_pt], 20)
+            .expect("start and end should resolve to polygons");
         assert!(!traj.is_empty());
         for step in &traj {
             assert_ne!(step[0], hole_centroid);
         }
+    }
+
+    #[test]
+    fn test_nearest_polygon_fallback_and_pibt_lookup_errors() {
+        let nav = generate_grid((0.0, 0.0), 10.0, 2, 2);
+        let bitmap = nav.build_bitmap_grid(2.0);
+
+        // Slightly outside polygon 0 ([0,10]x[0,10]) due to localization noise
+        assert_eq!(bitmap.get_polygon_at(-0.3, 5.0, &nav), None);
+        assert_eq!(bitmap.get_polygon_at_or_nearest(-0.3, 5.0, &nav, 0.5), Some(0));
+        assert_eq!(bitmap.get_polygon_at_or_nearest(-0.3, 5.0, &nav, 0.1), None);
+
+        let mut solver = PIBTOverNavGraph::init(nav.clone());
+        solver.set_snap_distance(0.5);
+
+        // Repeated solve() calls using cached bitmap with minor localization drift
+        let traj1 = solver
+            .solve(vec![(-0.3, 5.0)], vec![(20.3, 15.0)], 20)
+            .expect("drifted coordinates within snap_distance should succeed");
+        assert!(!traj1.is_empty());
+        assert_eq!(traj1.first().unwrap()[0], nav.polygons[0].centroid);
+        assert_eq!(traj1.last().unwrap()[0], nav.polygons[3].centroid);
+
+        let traj2 = solver
+            .solve(vec![nav.polygons[3].centroid], vec![nav.polygons[0].centroid], 20)
+            .expect("second solve on same PIBTOverNavGraph should succeed");
+        assert!(!traj2.is_empty());
+        assert_eq!(traj2.last().unwrap()[0], nav.polygons[0].centroid);
+
+        // Out-of-bounds start/goal returns Err instead of panicking
+        assert_eq!(
+            solver.solve(vec![(-10.0, -10.0)], vec![nav.polygons[3].centroid], 20),
+            Err(LookupError::StartOutOfBounds {
+                agent: 0,
+                position: (-10.0, -10.0)
+            })
+        );
+        assert_eq!(
+            solver.solve(vec![nav.polygons[0].centroid], vec![(100.0, 100.0)], 20),
+            Err(LookupError::GoalOutOfBounds {
+                agent: 0,
+                position: (100.0, 100.0)
+            })
+        );
     }
 }

@@ -1158,7 +1158,9 @@ fn run_scenario(cfg: &ScenarioConfig) -> Vec<Row> {
 
     let t0 = Instant::now();
     let mut pibt = PIBTOverNavGraph::init(cfg.nav_graph.clone());
-    let pibt_traj = pibt.solve(starts, ends, cfg.max_pibt_ticks);
+    let pibt_traj = pibt
+        .solve(starts, ends, cfg.max_pibt_ticks)
+        .unwrap_or_default();
     let pibt_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     if pibt_traj.is_empty() {
@@ -1202,7 +1204,7 @@ fn run_scenario(cfg: &ScenarioConfig) -> Vec<Row> {
 
     let t_lacam = Instant::now();
     let mut lacam = LaCAMOverNavGraph::init(cfg.nav_graph.clone(), DistanceMetric::Euclidean);
-    let lacam_sol = lacam.solve_nodes(&start_nodes, &goal_nodes, 200_000, None);
+    let lacam_sol = lacam.solve_nodes(&start_nodes, &goal_nodes, 200_000, None, None, None);
     let lacam_ms = t_lacam.elapsed().as_secs_f64() * 1e3;
 
     match lacam_sol {
@@ -1260,6 +1262,8 @@ fn run_scenario(cfg: &ScenarioConfig) -> Vec<Row> {
         &goal_nodes,
         200_000,
         Some(std::time::Duration::from_millis(10)),
+        None,
+        None,
     );
     let lacam_star_ms = t_lacam_star.elapsed().as_secs_f64() * 1e3;
 

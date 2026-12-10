@@ -1,8 +1,9 @@
-use crate::NavGraph;
+use crate::{GuidePreference, LookupError, NavGraph, PolygonBitmapGrid};
 use ::rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, VecDeque},
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::{Duration, Instant},
 };
 
@@ -48,10 +49,33 @@ impl Ord for DijkstraState {
     }
 }
 
+#[inline]
+fn is_blocked(blocked: Option<&[bool]>, node: usize) -> bool {
+    blocked.and_then(|m| m.get(node).copied()).unwrap_or(false)
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+}
+
 impl WeightedDistanceMatrix {
     /// Computes all-pairs shortest paths using either unweighted BFS (`HopCount`)
     /// or Dijkstra weighted by Euclidean distance between polygon centroids (`Euclidean`).
+    ///
+    /// Edges with `GuidePreference::BACKWARD` are excluded (only `FORWARD` and `NONE`
+    /// edges are traversed).
     pub fn from_nav_graph(nav: &NavGraph, metric: DistanceMetric) -> Self {
+        Self::compute(nav, metric, None)
+    }
+
+    /// Computes all-pairs shortest paths while excluding any polygon `v` where
+    /// `blocked.get(v) == Some(&true)`, and respecting edge `GuidePreference`.
+    pub fn from_nav_graph_masked(nav: &NavGraph, metric: DistanceMetric, blocked: &[bool]) -> Self {
+        Self::compute(nav, metric, Some(blocked))
+    }
+
+    fn compute(nav: &NavGraph, metric: DistanceMetric, blocked: Option<&[bool]>) -> Self {
         let n = nav.polygons.len();
         let mut matrix = vec![vec![f32::INFINITY; n]; n];
 
@@ -59,13 +83,19 @@ impl WeightedDistanceMatrix {
             DistanceMetric::HopCount => {
                 let mut q = VecDeque::with_capacity(n);
                 for start in 0..n {
+                    if is_blocked(blocked, start) {
+                        continue;
+                    }
                     let row = &mut matrix[start];
                     row[start] = 0.0;
                     q.clear();
                     q.push_back(start);
                     while let Some(u) = q.pop_front() {
                         let next_d = row[u] + 1.0;
-                        for &(v, _) in &nav.connections[u] {
+                        for &(v, guide) in &nav.connections[u] {
+                            if !guide.is_traversable() || is_blocked(blocked, v) {
+                                continue;
+                            }
                             if row[v].is_infinite() {
                                 row[v] = next_d;
                                 q.push_back(v);
@@ -75,12 +105,16 @@ impl WeightedDistanceMatrix {
                 }
             }
             DistanceMetric::Euclidean => {
-                // Precompute edge lengths
+                // Precompute edge lengths for traversable, unblocked edges
                 let adj: Vec<Vec<(usize, f32)>> = (0..n)
                     .map(|u| {
+                        if is_blocked(blocked, u) {
+                            return Vec::new();
+                        }
                         let cu = nav.polygons[u].centroid;
                         nav.connections[u]
                             .iter()
+                            .filter(|&&(v, guide)| guide.is_traversable() && !is_blocked(blocked, v))
                             .map(|&(v, _)| {
                                 let cv = nav.polygons[v].centroid;
                                 let d = (cv.0 - cu.0).hypot(cv.1 - cu.1);
@@ -92,6 +126,9 @@ impl WeightedDistanceMatrix {
 
                 let mut heap = BinaryHeap::new();
                 for start in 0..n {
+                    if is_blocked(blocked, start) {
+                        continue;
+                    }
                     let row = &mut matrix[start];
                     row[start] = 0.0;
                     heap.clear();
@@ -189,16 +226,29 @@ pub struct LaCAMSolution {
 pub struct LaCAMOverNavGraph {
     pub nav_graph: NavGraph,
     pub distance_matrix: WeightedDistanceMatrix,
+    pub bitmap: PolygonBitmapGrid,
+    pub snap_distance: f32,
     pub metric: DistanceMetric,
     rng: StdRng,
 }
 
 impl LaCAMOverNavGraph {
     pub fn init(nav_graph: NavGraph, metric: DistanceMetric) -> Self {
+        Self::init_with_bitmap_resolution(nav_graph, metric, 0.5)
+    }
+
+    pub fn init_with_bitmap_resolution(
+        nav_graph: NavGraph,
+        metric: DistanceMetric,
+        bitmap_resolution: f32,
+    ) -> Self {
         let distance_matrix = WeightedDistanceMatrix::from_nav_graph(&nav_graph, metric);
+        let bitmap = nav_graph.build_bitmap_grid(bitmap_resolution);
         Self {
             nav_graph,
             distance_matrix,
+            bitmap,
+            snap_distance: 0.5,
             metric,
             rng: StdRng::seed_from_u64(42),
         }
@@ -208,23 +258,64 @@ impl LaCAMOverNavGraph {
         self.rng = StdRng::seed_from_u64(seed);
     }
 
+    /// Configures the maximum distance to snap out-of-bounds start/goal coordinates
+    /// to the nearest polygon boundary (set to `0.0` to disable snapping).
+    pub fn set_snap_distance(&mut self, max_distance: f32) {
+        self.snap_distance = max_distance.max(0.0);
+    }
+
+    /// Rebuilds the cached `PolygonBitmapGrid` at the given resolution.
+    pub fn set_bitmap_resolution(&mut self, resolution: f32) {
+        self.bitmap = self.nav_graph.build_bitmap_grid(resolution);
+    }
+
+    /// Maps continuous `(x, y)` start and goal coordinates to polygon node IDs using
+    /// the cached `PolygonBitmapGrid` with nearest-polygon fallback up to `self.snap_distance`.
+    pub fn lookup_nodes(
+        &self,
+        starts: &[(f32, f32)],
+        ends: &[(f32, f32)],
+    ) -> Result<(Vec<usize>, Vec<usize>), LookupError> {
+        if starts.len() != ends.len() {
+            return Err(LookupError::MismatchedAgentCount {
+                starts: starts.len(),
+                ends: ends.len(),
+            });
+        }
+        let mut start_nodes = Vec::with_capacity(starts.len());
+        for (agent, &(x, y)) in starts.iter().enumerate() {
+            let poly = self
+                .bitmap
+                .get_polygon_at_or_nearest(x, y, &self.nav_graph, self.snap_distance)
+                .ok_or(LookupError::StartOutOfBounds {
+                    agent,
+                    position: (x, y),
+                })?;
+            start_nodes.push(poly);
+        }
+        let mut goal_nodes = Vec::with_capacity(ends.len());
+        for (agent, &(x, y)) in ends.iter().enumerate() {
+            let poly = self
+                .bitmap
+                .get_polygon_at_or_nearest(x, y, &self.nav_graph, self.snap_distance)
+                .ok_or(LookupError::GoalOutOfBounds {
+                    agent,
+                    position: (x, y),
+                })?;
+            goal_nodes.push(poly);
+        }
+        Ok((start_nodes, goal_nodes))
+    }
+
     /// Solve from continuous `(x, y)` start/goal coordinates, stopping at the first solution.
     pub fn solve(
         &mut self,
         starts: &[(f32, f32)],
         ends: &[(f32, f32)],
         max_iterations: usize,
-    ) -> Option<LaCAMSolution> {
-        let bitmap = self.nav_graph.build_bitmap_grid(0.5);
-        let start_nodes: Option<Vec<usize>> = starts
-            .iter()
-            .map(|&(x, y)| bitmap.get_polygon_at(x, y, &self.nav_graph))
-            .collect();
-        let goal_nodes: Option<Vec<usize>> = ends
-            .iter()
-            .map(|&(x, y)| bitmap.get_polygon_at(x, y, &self.nav_graph))
-            .collect();
-        self.solve_nodes(&start_nodes?, &goal_nodes?, max_iterations, None)
+    ) -> Result<Option<LaCAMSolution>, LookupError> {
+        let (start_nodes, goal_nodes) = self.lookup_nodes(starts, ends)?;
+        Ok(self.solve_nodes(&start_nodes, &goal_nodes, max_iterations, None, None, None))
     }
 
     /// Anytime LaCAM*: searches up to `time_limit` (or `max_iterations`), continuously
@@ -235,38 +326,89 @@ impl LaCAMOverNavGraph {
         ends: &[(f32, f32)],
         max_iterations: usize,
         time_limit: Duration,
-    ) -> Option<LaCAMSolution> {
-        let bitmap = self.nav_graph.build_bitmap_grid(0.5);
-        let start_nodes: Option<Vec<usize>> = starts
-            .iter()
-            .map(|&(x, y)| bitmap.get_polygon_at(x, y, &self.nav_graph))
-            .collect();
-        let goal_nodes: Option<Vec<usize>> = ends
-            .iter()
-            .map(|&(x, y)| bitmap.get_polygon_at(x, y, &self.nav_graph))
-            .collect();
-        self.solve_nodes(&start_nodes?, &goal_nodes?, max_iterations, Some(time_limit))
+    ) -> Result<Option<LaCAMSolution>, LookupError> {
+        let (start_nodes, goal_nodes) = self.lookup_nodes(starts, ends)?;
+        Ok(self.solve_nodes(
+            &start_nodes,
+            &goal_nodes,
+            max_iterations,
+            Some(time_limit),
+            None,
+            None,
+        ))
+    }
+
+    /// Solve from continuous `(x, y)` coordinates with optional blocked-polygon mask,
+    /// anytime budget, and cancellation flag.
+    pub fn solve_with_options(
+        &mut self,
+        starts: &[(f32, f32)],
+        ends: &[(f32, f32)],
+        max_iterations: usize,
+        anytime_budget: Option<Duration>,
+        blocked: Option<&[bool]>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<LaCAMSolution>, LookupError> {
+        let (start_nodes, goal_nodes) = self.lookup_nodes(starts, ends)?;
+        Ok(self.solve_nodes(
+            &start_nodes,
+            &goal_nodes,
+            max_iterations,
+            anytime_budget,
+            blocked,
+            cancel,
+        ))
     }
 
     /// Core LaCAM / LaCAM* solver operating directly on polygon node IDs.
     /// - If `anytime_budget` is `None`: returns immediately upon reaching `goal_nodes` (LaCAM).
     /// - If `anytime_budget` is `Some(dur)`: continues searching and rewiring until `dur` elapses (LaCAM*).
+    /// - If `blocked` is `Some(mask)`: excludes any polygon `v` where `mask.get(v) == Some(&true)`
+    ///   without cloning or mutating `self.nav_graph`.
+    /// - If `cancel` is `Some(flag)` and `flag.load(Ordering::Relaxed)` becomes `true`,
+    ///   aborts immediately and returns `None`.
     pub fn solve_nodes(
         &mut self,
         start_nodes: &[usize],
         goal_nodes: &[usize],
         max_iterations: usize,
         anytime_budget: Option<Duration>,
+        blocked: Option<&[bool]>,
+        cancel: Option<&AtomicBool>,
     ) -> Option<LaCAMSolution> {
+        if is_cancelled(cancel) {
+            return None;
+        }
         let n_agents = start_nodes.len();
         if n_agents == 0 || n_agents != goal_nodes.len() {
             return None;
         }
         let n_verts = self.nav_graph.polygons.len();
 
+        // Bounds and blocked checks on starts/goals
+        for i in 0..n_agents {
+            if start_nodes[i] >= n_verts || goal_nodes[i] >= n_verts {
+                return None;
+            }
+            if is_blocked(blocked, start_nodes[i]) || is_blocked(blocked, goal_nodes[i]) {
+                return None;
+            }
+        }
+
+        // Only recompute a masked distance matrix if at least one polygon is blocked
+        let active_blocked = blocked.filter(|mask| mask.iter().any(|&b| b));
+        let masked_dm = active_blocked.map(|mask| {
+            WeightedDistanceMatrix::from_nav_graph_masked(&self.nav_graph, self.metric, mask)
+        });
+        let dm = masked_dm.as_ref().unwrap_or(&self.distance_matrix);
+
+        if is_cancelled(cancel) {
+            return None;
+        }
+
         // Sanity check: all goals reachable from starts
         for i in 0..n_agents {
-            if self.distance_matrix.dist(start_nodes[i], goal_nodes[i]).is_infinite() {
+            if dm.dist(start_nodes[i], goal_nodes[i]).is_infinite() {
                 return None;
             }
         }
@@ -277,16 +419,13 @@ impl LaCAMOverNavGraph {
 
         // Initial priorities: normalized distance + small deterministic tie-breaker
         let max_d = (0..n_agents)
-            .map(|i| self.distance_matrix.dist(start_q[i], goal_q[i]))
+            .map(|i| dm.dist(start_q[i], goal_q[i]))
             .fold(1.0_f32, f32::max);
         let init_priorities: Vec<f32> = (0..n_agents)
-            .map(|i| {
-                self.distance_matrix.dist(start_q[i], goal_q[i]) / max_d
-                    + (i as f32) * 1e-4
-            })
+            .map(|i| dm.dist(start_q[i], goal_q[i]) / max_d + (i as f32) * 1e-4)
             .collect();
         let init_order = sorted_agent_order(&init_priorities);
-        let init_h = self.heuristic(&start_q, &goal_q);
+        let init_h = heuristic(dm, &start_q, &goal_q);
 
         let mut arena: Vec<HNode> = Vec::with_capacity(1024);
         let mut explored: HashMap<Vec<usize>, usize> = HashMap::new();
@@ -313,6 +452,9 @@ impl LaCAMOverNavGraph {
         let mut occupied_nxt: Vec<Option<usize>> = vec![None; n_verts];
 
         while let Some(&n_idx) = open.last() {
+            if is_cancelled(cancel) {
+                return None;
+            }
             iterations += 1;
             if iterations > max_iterations {
                 break;
@@ -351,14 +493,17 @@ impl LaCAMOverNavGraph {
             if c.depth() < n_agents {
                 let agent = arena[n_idx].order[c.depth()];
                 let u = arena[n_idx].q[agent];
-                let mut candidates = self.candidate_vertices(u, goal_q[agent]);
-                // Sort candidates by distance to goal
-                candidates.sort_by(|&a, &b| {
-                    let da = self.distance_matrix.dist(a, goal_q[agent]);
-                    let db = self.distance_matrix.dist(b, goal_q[agent]);
-                    da.partial_cmp(&db).unwrap_or(Ordering::Equal)
+                let mut candidates =
+                    candidate_vertices(&self.nav_graph, dm, active_blocked, u, goal_q[agent]);
+                // Sort candidates by distance to goal, preferring FORWARD guide edges on ties
+                candidates.sort_by(|&(a, ga), &(b, gb)| {
+                    let da = dm.dist(a, goal_q[agent]);
+                    let db = dm.dist(b, goal_q[agent]);
+                    da.partial_cmp(&db)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| guide_rank(ga).cmp(&guide_rank(gb)))
                 });
-                for v in candidates {
+                for (v, _) in candidates {
                     arena[n_idx].tree.push_back(c.extend(agent, v));
                 }
             }
@@ -366,7 +511,11 @@ impl LaCAMOverNavGraph {
             // Generate successor configuration via constrained PIBT
             let q_curr = arena[n_idx].q.clone();
             let order = arena[n_idx].order.clone();
-            let Some(q_next) = self.generate_config_pibt(
+            let Some(q_next) = generate_config_pibt(
+                &self.nav_graph,
+                dm,
+                active_blocked,
+                &mut self.rng,
                 &q_curr,
                 &goal_q,
                 &order,
@@ -392,7 +541,10 @@ impl LaCAMOverNavGraph {
                         self.rewire_dijkstra(&mut arena, existing_idx, &goal_q);
                     }
                     // Occasionally re-explore known nodes in LaCAM* for diversity
-                    if goal_node_idx.is_none() || arena[existing_idx].g + arena[existing_idx].h < arena[goal_node_idx.unwrap()].g {
+                    if goal_node_idx.is_none()
+                        || arena[existing_idx].g + arena[existing_idx].h
+                            < arena[goal_node_idx.unwrap()].g
+                    {
                         open.push(existing_idx);
                     }
                 }
@@ -411,7 +563,7 @@ impl LaCAMOverNavGraph {
                 .collect();
             let new_order = sorted_agent_order(&new_priorities);
             let new_g = arena[n_idx].g + step_cost;
-            let new_h = self.heuristic(&q_next, &goal_q);
+            let new_h = heuristic(dm, &q_next, &goal_q);
             let new_idx = arena.len();
 
             arena[n_idx].neighbors.push(new_idx);
@@ -455,16 +607,6 @@ impl LaCAMOverNavGraph {
         })
     }
 
-    fn candidate_vertices(&self, u: usize, goal: usize) -> Vec<usize> {
-        let mut cands: Vec<usize> = self.nav_graph.connections[u]
-            .iter()
-            .map(|&(v, _)| v)
-            .filter(|&v| !self.distance_matrix.dist(v, goal).is_infinite())
-            .collect();
-        cands.push(u); // Wait action is always legal in LaCAM
-        cands
-    }
-
     fn transition_cost(&self, q_from: &[usize], q_to: &[usize], goals: &[usize]) -> f32 {
         let mut cost = 0.0_f32;
         for i in 0..q_from.len() {
@@ -486,13 +628,6 @@ impl LaCAMOverNavGraph {
             }
         }
         cost
-    }
-
-    fn heuristic(&self, q: &[usize], goals: &[usize]) -> f32 {
-        q.iter()
-            .enumerate()
-            .map(|(i, &u)| self.distance_matrix.dist(u, goals[i]))
-            .sum()
     }
 
     fn rewire_dijkstra(&self, arena: &mut [HNode], start_idx: usize, goals: &[usize]) {
@@ -520,129 +655,199 @@ impl LaCAMOverNavGraph {
             }
         }
     }
+}
 
-    /// Constrained PIBT successor configuration generator.
-    fn generate_config_pibt(
-        &mut self,
-        q_from: &[usize],
-        goals: &[usize],
-        order: &[usize],
-        constraint: &LNode,
-        occupied_now: &mut [Option<usize>],
-        occupied_nxt: &mut [Option<usize>],
-    ) -> Option<Vec<usize>> {
-        let n_agents = q_from.len();
-        let mut q_to: Vec<Option<usize>> = vec![None; n_agents];
+/// Tie-break rank for `GuidePreference`: prefer guided `FORWARD` edges over unguided `NONE`
+/// edges (and wait actions) when distances to goal are equal.
+#[inline]
+fn guide_rank(guide: Option<GuidePreference>) -> u8 {
+    match guide {
+        Some(GuidePreference::FORWARD) => 0,
+        Some(GuidePreference::NONE) => 1,
+        None => 2, // Wait action
+        Some(GuidePreference::BACKWARD) => 3,
+    }
+}
 
-        // Populate occupied_now
-        for (a, &u) in q_from.iter().enumerate() {
-            occupied_now[u] = Some(a);
+fn candidate_vertices(
+    nav_graph: &NavGraph,
+    dm: &WeightedDistanceMatrix,
+    blocked: Option<&[bool]>,
+    u: usize,
+    goal: usize,
+) -> Vec<(usize, Option<GuidePreference>)> {
+    let mut cands: Vec<(usize, Option<GuidePreference>)> = nav_graph.connections[u]
+        .iter()
+        .filter(|&&(v, guide)| {
+            guide.is_traversable() && !is_blocked(blocked, v) && !dm.dist(v, goal).is_infinite()
+        })
+        .map(|&(v, guide)| (v, Some(guide)))
+        .collect();
+    if !is_blocked(blocked, u) {
+        cands.push((u, None)); // Wait action is legal if current polygon is unblocked
+    }
+    cands
+}
+
+fn heuristic(dm: &WeightedDistanceMatrix, q: &[usize], goals: &[usize]) -> f32 {
+    q.iter()
+        .enumerate()
+        .map(|(i, &u)| dm.dist(u, goals[i]))
+        .sum()
+}
+
+/// Constrained PIBT successor configuration generator.
+#[allow(clippy::too_many_arguments)]
+fn generate_config_pibt(
+    nav_graph: &NavGraph,
+    dm: &WeightedDistanceMatrix,
+    blocked: Option<&[bool]>,
+    rng: &mut StdRng,
+    q_from: &[usize],
+    goals: &[usize],
+    order: &[usize],
+    constraint: &LNode,
+    occupied_now: &mut [Option<usize>],
+    occupied_nxt: &mut [Option<usize>],
+) -> Option<Vec<usize>> {
+    let n_agents = q_from.len();
+    let mut q_to: Vec<Option<usize>> = vec![None; n_agents];
+
+    // Populate occupied_now
+    for (a, &u) in q_from.iter().enumerate() {
+        occupied_now[u] = Some(a);
+    }
+
+    let mut valid = true;
+
+    // 1. Apply hard constraints from LNode
+    for (&a, &v) in constraint.who.iter().zip(constraint.where_to.iter()) {
+        if is_blocked(blocked, v) || occupied_nxt[v].is_some() {
+            valid = false;
+            break;
         }
-
-        let mut valid = true;
-
-        // 1. Apply hard constraints from LNode
-        for (&a, &v) in constraint.who.iter().zip(constraint.where_to.iter()) {
-            if occupied_nxt[v].is_some() {
+        // Swap conflict with an already-assigned agent
+        if let Some(other) = occupied_now[v] {
+            if other != a && q_to[other] == Some(q_from[a]) {
                 valid = false;
                 break;
             }
-            // Swap conflict with an already-assigned agent
-            if let Some(other) = occupied_now[v] {
-                if other != a && q_to[other] == Some(q_from[a]) {
+        }
+        occupied_nxt[v] = Some(a);
+        q_to[a] = Some(v);
+    }
+
+    // 2. Plan remaining unconstrained agents via recursive PIBT
+    if valid {
+        for &a in order {
+            if q_to[a].is_none() {
+                if !pibt_step(
+                    nav_graph,
+                    dm,
+                    blocked,
+                    rng,
+                    a,
+                    q_from,
+                    goals,
+                    &mut q_to,
+                    occupied_now,
+                    occupied_nxt,
+                ) {
                     valid = false;
                     break;
                 }
             }
-            occupied_nxt[v] = Some(a);
-            q_to[a] = Some(v);
-        }
-
-        // 2. Plan remaining unconstrained agents via recursive PIBT
-        if valid {
-            for &a in order {
-                if q_to[a].is_none() {
-                    if !self.pibt_step(a, q_from, goals, &mut q_to, occupied_now, occupied_nxt) {
-                        valid = false;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Clean up reusable occupancy tables
-        for &u in q_from {
-            occupied_now[u] = None;
-        }
-        for v in q_to.iter().flatten() {
-            occupied_nxt[*v] = None;
-        }
-
-        if valid {
-            Some(q_to.into_iter().map(|v| v.unwrap()).collect())
-        } else {
-            None
         }
     }
 
-    fn pibt_step(
-        &mut self,
-        agent: usize,
-        q_from: &[usize],
-        goals: &[usize],
-        q_to: &mut [Option<usize>],
-        occupied_now: &[Option<usize>],
-        occupied_nxt: &mut [Option<usize>],
-    ) -> bool {
-        let u = q_from[agent];
-        let goal = goals[agent];
-        let mut cands = self.candidate_vertices(u, goal);
-        cands.shuffle(&mut self.rng);
-        cands.sort_by(|&a, &b| {
-            let da = self.distance_matrix.dist(a, goal);
-            let db = self.distance_matrix.dist(b, goal);
-            da.partial_cmp(&db)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| {
-                    // Tie-break: prefer unoccupied vertices
-                    let oa = occupied_now[a].is_some();
-                    let ob = occupied_now[b].is_some();
-                    oa.cmp(&ob)
-                })
-        });
+    // Clean up reusable occupancy tables
+    for &u in q_from {
+        occupied_now[u] = None;
+    }
+    for v in q_to.iter().flatten() {
+        occupied_nxt[*v] = None;
+    }
 
-        for v in cands {
-            // Vertex conflict
-            if occupied_nxt[v].is_some() {
+    if valid {
+        Some(q_to.into_iter().map(|v| v.unwrap()).collect())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pibt_step(
+    nav_graph: &NavGraph,
+    dm: &WeightedDistanceMatrix,
+    blocked: Option<&[bool]>,
+    rng: &mut StdRng,
+    agent: usize,
+    q_from: &[usize],
+    goals: &[usize],
+    q_to: &mut [Option<usize>],
+    occupied_now: &[Option<usize>],
+    occupied_nxt: &mut [Option<usize>],
+) -> bool {
+    let u = q_from[agent];
+    let goal = goals[agent];
+    let mut cands = candidate_vertices(nav_graph, dm, blocked, u, goal);
+    cands.shuffle(rng);
+    cands.sort_by(|&(a, ga), &(b, gb)| {
+        let da = dm.dist(a, goal);
+        let db = dm.dist(b, goal);
+        da.partial_cmp(&db)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| guide_rank(ga).cmp(&guide_rank(gb)))
+            .then_with(|| {
+                // Tie-break: prefer unoccupied vertices
+                let oa = occupied_now[a].is_some();
+                let ob = occupied_now[b].is_some();
+                oa.cmp(&ob)
+            })
+    });
+
+    for (v, _) in cands {
+        // Vertex conflict
+        if occupied_nxt[v].is_some() {
+            continue;
+        }
+        // Swap conflict
+        if let Some(other) = occupied_now[v] {
+            if other != agent && q_to[other] == Some(u) {
                 continue;
             }
-            // Swap conflict
-            if let Some(other) = occupied_now[v] {
-                if other != agent && q_to[other] == Some(u) {
+        }
+
+        // Tentatively reserve v
+        occupied_nxt[v] = Some(agent);
+        q_to[agent] = Some(v);
+
+        // Priority inheritance if another unassigned agent is currently at v
+        if let Some(other) = occupied_now[v] {
+            if other != agent && q_to[other].is_none() {
+                if !pibt_step(
+                    nav_graph,
+                    dm,
+                    blocked,
+                    rng,
+                    other,
+                    q_from,
+                    goals,
+                    q_to,
+                    occupied_now,
+                    occupied_nxt,
+                ) {
+                    occupied_nxt[v] = None;
+                    q_to[agent] = None;
                     continue;
                 }
             }
-
-            // Tentatively reserve v
-            occupied_nxt[v] = Some(agent);
-            q_to[agent] = Some(v);
-
-            // Priority inheritance if another unassigned agent is currently at v
-            if let Some(other) = occupied_now[v] {
-                if other != agent && q_to[other].is_none() {
-                    if !self.pibt_step(other, q_from, goals, q_to, occupied_now, occupied_nxt) {
-                        occupied_nxt[v] = None;
-                        q_to[agent] = None;
-                        continue;
-                    }
-                }
-            }
-
-            return true;
         }
 
-        false
+        return true;
     }
+
+    false
 }
 
 fn sorted_agent_order(priorities: &[f32]) -> Vec<usize> {
@@ -653,4 +858,359 @@ fn sorted_agent_order(priorities: &[f32]) -> Vec<usize> {
             .unwrap_or(Ordering::Equal)
     });
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate_grid;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_weighted_distance_matrix_masked() {
+        // 3x3 grid:
+        // 0 1 2
+        // 3 4 5
+        // 6 7 8
+        let nav = generate_grid((0.0, 0.0), 10.0, 3, 3);
+        let mut blocked = vec![false; nav.polygons.len()];
+        // Block the entire middle column (3, 4, 5) except node 5
+        blocked[3] = true;
+        blocked[4] = true;
+
+        for metric in [DistanceMetric::HopCount, DistanceMetric::Euclidean] {
+            let dm = WeightedDistanceMatrix::from_nav_graph_masked(&nav, metric, &blocked);
+            // Blocked nodes are unreachable
+            assert!(dm.dist(0, 4).is_infinite());
+            assert!(dm.dist(4, 0).is_infinite());
+            assert!(dm.dist(3, 3).is_infinite());
+
+            // Path from 0 -> 6 must detour through 1 -> 2 -> 5 -> 8 -> 7 -> 6 (6 hops)
+            if metric == DistanceMetric::HopCount {
+                assert_eq!(dm.dist(0, 6), 6.0);
+            } else {
+                assert!((dm.dist(0, 6) - 60.0).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lacam_blocked_mask_routes_around_without_mutating_navgraph() {
+        let nav = generate_grid((0.0, 0.0), 10.0, 3, 3);
+        let mut solver = LaCAMOverNavGraph::init(nav, DistanceMetric::Euclidean);
+
+        // Block center node 4 and node 3 so path 0 -> 6 must go around the right side
+        let mut blocked = vec![false; 9];
+        blocked[3] = true;
+        blocked[4] = true;
+
+        let sol = solver
+            .solve_nodes(&[0], &[6], 10_000, None, Some(&blocked), None)
+            .expect("should route around blocked polygons");
+        assert_eq!(sol.node_paths.first().unwrap(), &vec![0]);
+        assert_eq!(sol.node_paths.last().unwrap(), &vec![6]);
+        for cfg in &sol.node_paths {
+            assert!(!blocked[cfg[0]], "agent entered blocked polygon {}", cfg[0]);
+        }
+
+        // Start or goal blocked returns None
+        assert!(
+            solver
+                .solve_nodes(&[4], &[6], 10_000, None, Some(&blocked), None)
+                .is_none()
+        );
+        assert!(
+            solver
+                .solve_nodes(&[0], &[4], 10_000, None, Some(&blocked), None)
+                .is_none()
+        );
+
+        // Blocking full cut (3, 4, 5) makes 0 -> 6 unreachable
+        blocked[5] = true;
+        assert!(
+            solver
+                .solve_nodes(&[0], &[6], 10_000, None, Some(&blocked), None)
+                .is_none()
+        );
+
+        // Unmasked solve on the same solver still uses the intact graph (2 hops: 0 -> 3 -> 6)
+        let unmasked = solver
+            .solve_nodes(&[0], &[6], 10_000, None, None, None)
+            .expect("unmasked solve should succeed");
+        assert_eq!(unmasked.node_paths.len(), 3);
+    }
+
+    #[test]
+    fn test_guide_preference_directed_ring() {
+        // 4-node one-way ring: 0 -> 1 -> 2 -> 3 -> 0
+        let mut nav = NavGraph::default();
+        let n0 = nav.add_rectangle(0.0, 0.0, 10.0, 10.0);
+        let n1 = nav.add_rectangle(10.0, 0.0, 10.0, 10.0);
+        let n2 = nav.add_rectangle(10.0, 10.0, 10.0, 10.0);
+        let n3 = nav.add_rectangle(0.0, 10.0, 10.0, 10.0);
+        nav.add_edge(n0, n1, GuidePreference::FORWARD);
+        nav.add_edge(n1, n2, GuidePreference::FORWARD);
+        nav.add_edge(n2, n3, GuidePreference::FORWARD);
+        nav.add_edge(n3, n0, GuidePreference::FORWARD);
+
+        for metric in [DistanceMetric::HopCount, DistanceMetric::Euclidean] {
+            let dm = WeightedDistanceMatrix::from_nav_graph(&nav, metric);
+            if metric == DistanceMetric::HopCount {
+                assert_eq!(dm.dist(n0, n1), 1.0);
+                // Cannot go directly 0 -> 3 (BACKWARD); must go 0 -> 1 -> 2 -> 3
+                assert_eq!(dm.dist(n0, n3), 3.0);
+            } else {
+                assert!((dm.dist(n0, n1) - 10.0).abs() < 1e-3);
+                assert!((dm.dist(n0, n3) - 30.0).abs() < 1e-3);
+            }
+
+            let mut solver = LaCAMOverNavGraph::init(nav.clone(), metric);
+            // Two agents swapping on a one-way ring must strictly follow FORWARD edges
+            let sol = solver
+                .solve_nodes(&[n0, n2], &[n3, n1], 10_000, None, None, None)
+                .expect("should solve on directed ring");
+            assert_eq!(sol.node_paths.last().unwrap(), &vec![n3, n1]);
+
+            for w in sol.node_paths.windows(2) {
+                for a in 0..2 {
+                    let u = w[0][a];
+                    let v = w[1][a];
+                    if u != v {
+                        let edge_allowed = nav.connections[u]
+                            .iter()
+                            .any(|&(nbr, g)| nbr == v && g.is_traversable());
+                        assert!(
+                            edge_allowed,
+                            "agent {a} traversed disallowed edge {u} -> {v}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_guide_preference_tie_breaks_toward_forward() {
+        // Diamond graph: 0 -> 1 -> 3 (FORWARD) vs 0 -> 2 -> 3 (NONE), equal Euclidean length
+        let mut nav = NavGraph::default();
+        let n0 = nav.add_rectangle(0.0, 10.0, 10.0, 10.0);
+        let n1 = nav.add_rectangle(10.0, 0.0, 10.0, 10.0);
+        let n2 = nav.add_rectangle(10.0, 20.0, 10.0, 10.0);
+        let n3 = nav.add_rectangle(20.0, 10.0, 10.0, 10.0);
+        nav.add_edge(n0, n1, GuidePreference::FORWARD);
+        nav.add_edge(n1, n3, GuidePreference::FORWARD);
+        nav.add_edge(n0, n2, GuidePreference::NONE);
+        nav.add_edge(n2, n3, GuidePreference::NONE);
+
+        let mut solver = LaCAMOverNavGraph::init(nav, DistanceMetric::Euclidean);
+        let sol = solver
+            .solve_nodes(&[n0], &[n3], 1_000, None, None, None)
+            .expect("should solve diamond");
+        assert_eq!(sol.node_paths, vec![vec![n0], vec![n1], vec![n3]]);
+    }
+
+    #[test]
+    fn test_guide_preference_backward_only_unreachable() {
+        // Directed corridor: 0 -> 1 -> 2 (0->1 added as FORWARD, 2->1 added as BACKWARD)
+        let mut nav = NavGraph::default();
+        let n0 = nav.add_rectangle(0.0, 0.0, 10.0, 10.0);
+        let n1 = nav.add_rectangle(10.0, 0.0, 10.0, 10.0);
+        let n2 = nav.add_rectangle(20.0, 0.0, 10.0, 10.0);
+        nav.add_edge(n0, n1, GuidePreference::FORWARD);
+        // Adding (n2, n1, BACKWARD) means n2 -> n1 is BACKWARD and n1 -> n2 is FORWARD
+        nav.add_edge(n2, n1, GuidePreference::BACKWARD);
+
+        for metric in [DistanceMetric::HopCount, DistanceMetric::Euclidean] {
+            let dm = WeightedDistanceMatrix::from_nav_graph(&nav, metric);
+            assert!(dm.dist(n0, n2).is_finite());
+            assert!(dm.dist(n2, n0).is_infinite());
+            assert!(dm.dist(n1, n0).is_infinite());
+            assert!(dm.dist(n2, n1).is_infinite());
+
+            let mut solver = LaCAMOverNavGraph::init(nav.clone(), metric);
+            let fwd = solver
+                .solve_nodes(&[n0], &[n2], 1_000, None, None, None)
+                .expect("forward traversal 0 -> 1 -> 2 should succeed");
+            assert_eq!(fwd.node_paths, vec![vec![n0], vec![n1], vec![n2]]);
+
+            // Reverse traversal is strictly forbidden
+            assert!(
+                solver
+                    .solve_nodes(&[n2], &[n0], 1_000, None, None, None)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn test_guide_preference_combined_with_blocked_mask() {
+        // 0 -> 1 -> 3 (FORWARD lane)
+        // 0 -> 2 -> 3 (NONE lane)
+        // 3 -> 4 -> 0 (FORWARD return lane, so 0 -> 4 is BACKWARD)
+        let mut nav = NavGraph::default();
+        let n0 = nav.add_rectangle(0.0, 10.0, 10.0, 10.0);
+        let n1 = nav.add_rectangle(10.0, 0.0, 10.0, 10.0);
+        let n2 = nav.add_rectangle(10.0, 20.0, 10.0, 10.0);
+        let n3 = nav.add_rectangle(20.0, 10.0, 10.0, 10.0);
+        let n4 = nav.add_rectangle(10.0, 30.0, 10.0, 10.0);
+        nav.add_edge(n0, n1, GuidePreference::FORWARD);
+        nav.add_edge(n1, n3, GuidePreference::FORWARD);
+        nav.add_edge(n0, n2, GuidePreference::NONE);
+        nav.add_edge(n2, n3, GuidePreference::NONE);
+        nav.add_edge(n3, n4, GuidePreference::FORWARD);
+        nav.add_edge(n4, n0, GuidePreference::FORWARD);
+
+        let mut solver = LaCAMOverNavGraph::init(nav, DistanceMetric::Euclidean);
+
+        // Blocking the FORWARD lane (n1) forces fallback to the NONE lane (n2),
+        // without ever violating the BACKWARD edge 0 -> 4.
+        let mut blocked = vec![false; 5];
+        blocked[n1] = true;
+        let sol = solver
+            .solve_nodes(&[n0], &[n3], 1_000, None, Some(&blocked), None)
+            .expect("should fall back to unblocked NONE lane");
+        assert_eq!(sol.node_paths, vec![vec![n0], vec![n2], vec![n3]]);
+
+        // Blocking both n1 and n2 leaves only the BACKWARD path 0 <- 4 <- 3, so unreachable.
+        blocked[n2] = true;
+        assert!(
+            solver
+                .solve_nodes(&[n0], &[n3], 1_000, None, Some(&blocked), None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_guide_preference_pibt_push_never_goes_backward() {
+        // Directed main lane: 0 -> 1 -> 2 (FORWARD), with a bidirectional side bay at 1 <-> 3 (NONE).
+        // Agent 0 sits at 1 (goal 1); Agent 1 starts at 0 (goal 2).
+        // When Agent 1 pushes Agent 0 out of 1, Agent 0 must step into 3 (or 2), NEVER backward to 0.
+        let mut nav = NavGraph::default();
+        let n0 = nav.add_rectangle(0.0, 0.0, 10.0, 10.0);
+        let n1 = nav.add_rectangle(10.0, 0.0, 10.0, 10.0);
+        let n2 = nav.add_rectangle(20.0, 0.0, 10.0, 10.0);
+        let n3 = nav.add_rectangle(10.0, 10.0, 10.0, 10.0);
+        nav.add_edge(n0, n1, GuidePreference::FORWARD);
+        nav.add_edge(n1, n2, GuidePreference::FORWARD);
+        nav.add_edge(n1, n3, GuidePreference::NONE);
+
+        let mut solver = LaCAMOverNavGraph::init(nav.clone(), DistanceMetric::Euclidean);
+        let sol = solver
+            .solve_nodes(&[n1, n0], &[n1, n2], 10_000, None, None, None)
+            .expect("agent 0 should yield into side bay so agent 1 reaches 2");
+        assert_eq!(sol.node_paths.last().unwrap(), &vec![n1, n2]);
+
+        for w in sol.node_paths.windows(2) {
+            for a in 0..2 {
+                let u = w[0][a];
+                let v = w[1][a];
+                if u != v {
+                    let allowed = nav.connections[u]
+                        .iter()
+                        .any(|&(nbr, g)| nbr == v && g.is_traversable());
+                    assert!(allowed, "agent {a} pushed along disallowed edge {u} -> {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_lacam_cancellation() {
+        let nav = generate_grid((0.0, 0.0), 10.0, 4, 4);
+        let mut solver = LaCAMOverNavGraph::init(nav, DistanceMetric::Euclidean);
+
+        // 1. Pre-cancelled flag returns None immediately
+        let cancel_now = AtomicBool::new(true);
+        assert!(
+            solver
+                .solve_nodes(&[0], &[15], 10_000, None, None, Some(&cancel_now))
+                .is_none()
+        );
+
+        // 2. Uncancelled flag succeeds normally
+        let not_cancelled = AtomicBool::new(false);
+        assert!(
+            solver
+                .solve_nodes(&[0], &[15], 10_000, None, None, Some(&not_cancelled))
+                .is_some()
+        );
+
+        // 3. Cancellation during a long anytime budget on a larger instance aborts promptly
+        let large_nav = generate_grid((0.0, 0.0), 10.0, 6, 6);
+        let mut large_solver = LaCAMOverNavGraph::init(large_nav, DistanceMetric::Euclidean);
+        let cancel_async = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel_async);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            trigger.store(true, AtomicOrdering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let res = large_solver.solve_nodes(
+            &[0, 1, 2, 3, 35, 34, 33, 32],
+            &[35, 34, 33, 32, 0, 1, 2, 3],
+            usize::MAX,
+            Some(Duration::from_secs(10)),
+            None,
+            Some(&cancel_async),
+        );
+        let elapsed = start.elapsed();
+        handle.join().unwrap();
+
+        assert!(res.is_none(), "cancelled solve_nodes should return None");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellation should abort promptly, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_lacam_cached_lookup_snap_and_errors() {
+        let nav = generate_grid((0.0, 0.0), 10.0, 3, 3);
+        let mut solver = LaCAMOverNavGraph::init(nav.clone(), DistanceMetric::Euclidean);
+        solver.set_snap_distance(1.0);
+
+        // Slightly outside polygon 0 ([0,10]x[0,10]) by 0.4 units -> snaps cleanly to polygon 0
+        let drifted_start = (-0.4, 5.0);
+        let drifted_goal = (30.4, 25.0);
+        let sol = solver
+            .solve(&[drifted_start], &[drifted_goal], 10_000)
+            .expect("within snap distance should not error")
+            .expect("should find path");
+        assert_eq!(sol.node_paths.first().unwrap(), &vec![0]);
+        assert_eq!(sol.node_paths.last().unwrap(), &vec![8]);
+
+        // Far outside snap distance -> returns Err(LookupError::StartOutOfBounds)
+        let err = solver
+            .solve(&[(-50.0, -50.0)], &[nav.polygons[8].centroid], 10_000)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LookupError::StartOutOfBounds {
+                agent: 0,
+                position: (-50.0, -50.0)
+            }
+        );
+
+        // Goal out of bounds -> returns Err(LookupError::GoalOutOfBounds)
+        let err = solver
+            .solve(&[nav.polygons[0].centroid], &[(500.0, 500.0)], 10_000)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LookupError::GoalOutOfBounds {
+                agent: 0,
+                position: (500.0, 500.0)
+            }
+        );
+
+        // Mismatched agent count -> returns Err(LookupError::MismatchedAgentCount)
+        let err = solver
+            .solve(&[nav.polygons[0].centroid], &[], 10_000)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LookupError::MismatchedAgentCount { starts: 1, ends: 0 }
+        );
+    }
 }
