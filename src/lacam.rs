@@ -1,5 +1,5 @@
 use crate::{GuidePreference, LookupError, NavGraph, PolygonBitmapGrid};
-use ::rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+use ::rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, VecDeque},
@@ -529,23 +529,50 @@ impl LaCAMOverNavGraph {
             let step_cost = self.transition_cost(&q_curr, &q_next, &goal_q);
 
             if let Some(&existing_idx) = explored.get(&q_next) {
-                if anytime_budget.is_some() {
-                    if !arena[n_idx].neighbors.contains(&existing_idx) {
-                        arena[n_idx].neighbors.push(existing_idx);
+                if !arena[n_idx].neighbors.contains(&existing_idx) {
+                    arena[n_idx].neighbors.push(existing_idx);
+                }
+                // Always rewire via Dijkstra if a lower-cost path to `existing_idx` is found,
+                // so even non-anytime DFS collapses winding paths via shortcuts in `arena`.
+                let new_g = arena[n_idx].g + step_cost;
+                let improved = new_g + 1e-5 < arena[existing_idx].g;
+                if improved {
+                    arena[existing_idx].parent = Some(n_idx);
+                    arena[existing_idx].g = new_g;
+                    self.rewire_dijkstra(&mut arena, existing_idx, &goal_q);
+                }
+                // Also check the reverse edge `existing_idx -> n_idx` when every agent's reverse
+                // move is traversable (e.g. bidirectional `NONE` edges). During DFS, back-edges
+                // from deep nodes to earlier ancestors have `g(n_idx) > g(existing_idx)`, so
+                // rewiring the reverse direction immediately collapses long DFS snakes.
+                if existing_idx != n_idx
+                    && self.is_transition_traversable(&arena[existing_idx].q, &q_curr)
+                {
+                    if !arena[existing_idx].neighbors.contains(&n_idx) {
+                        arena[existing_idx].neighbors.push(n_idx);
                     }
-                    // Dijkstra rewiring if a lower-cost path to `existing_idx` is found
-                    let new_g = arena[n_idx].g + step_cost;
-                    if new_g + 1e-5 < arena[existing_idx].g {
-                        arena[existing_idx].parent = Some(n_idx);
-                        arena[existing_idx].g = new_g;
-                        self.rewire_dijkstra(&mut arena, existing_idx, &goal_q);
+                    let rev_cost = self.transition_cost(&arena[existing_idx].q, &q_curr, &goal_q);
+                    let rev_g = arena[existing_idx].g + rev_cost;
+                    if rev_g + 1e-5 < arena[n_idx].g {
+                        arena[n_idx].parent = Some(existing_idx);
+                        arena[n_idx].g = rev_g;
+                        self.rewire_dijkstra(&mut arena, n_idx, &goal_q);
                     }
-                    // Occasionally re-explore known nodes in LaCAM* for diversity
-                    if goal_node_idx.is_none()
-                        || arena[existing_idx].g + arena[existing_idx].h
-                            < arena[goal_node_idx.unwrap()].g
-                    {
-                        open.push(existing_idx);
+                }
+                // In anytime LaCAM*, only re-push `existing_idx` after an initial solution is
+                // found (and only when it still has unexpanded constraints and can improve the
+                // incumbent). Re-pushing unconditionally before a solution is found causes LIFO
+                // ping-pong between already-explored nodes.
+                if anytime_budget.is_some()
+                    && existing_idx != n_idx
+                    && !arena[existing_idx].tree.is_empty()
+                {
+                    if let Some(g_idx) = goal_node_idx {
+                        if arena[existing_idx].g + arena[existing_idx].h < arena[g_idx].g - 1e-5
+                            && (improved || self.rng.random_bool(0.05))
+                        {
+                            open.push(existing_idx);
+                        }
                     }
                 }
                 continue;
@@ -566,6 +593,11 @@ impl LaCAMOverNavGraph {
             let new_h = heuristic(dm, &q_next, &goal_q);
             let new_idx = arena.len();
 
+            let mut new_neighbors = Vec::new();
+            if self.is_transition_traversable(&q_next, &q_curr) {
+                new_neighbors.push(n_idx);
+            }
+
             arena[n_idx].neighbors.push(new_idx);
             arena.push(HNode {
                 q: q_next.clone(),
@@ -575,7 +607,7 @@ impl LaCAMOverNavGraph {
                 tree: VecDeque::from([LNode::root()]),
                 g: new_g,
                 h: new_h,
-                neighbors: Vec::new(),
+                neighbors: new_neighbors,
             });
             explored.insert(q_next, new_idx);
             open.push(new_idx);
@@ -604,6 +636,17 @@ impl LaCAMOverNavGraph {
             node_paths,
             iterations,
             explored_configs: explored.len(),
+        })
+    }
+
+    /// Returns `true` if every agent's move `q_from[i] -> q_to[i]` is either a wait or
+    /// follows a traversable edge in `self.nav_graph` (respecting `GuidePreference`).
+    fn is_transition_traversable(&self, q_from: &[usize], q_to: &[usize]) -> bool {
+        q_from.iter().zip(q_to.iter()).all(|(&u, &v)| {
+            u == v
+                || self.nav_graph.connections[u]
+                    .iter()
+                    .any(|&(nbr, g)| nbr == v && g.is_traversable())
         })
     }
 
@@ -1211,6 +1254,97 @@ mod tests {
         assert_eq!(
             err,
             LookupError::MismatchedAgentCount { starts: 1, ends: 0 }
+        );
+    }
+
+    fn build_t_junction_nav_graph() -> (NavGraph, Vec<usize>, Vec<usize>) {
+        // Horizontal corridor: 0 - 1 - 2 - 3 - 4 - 5 - 6 (y = 0)
+        // Vertical stem off node 3: 3 - 7 - 8 - 9 (x = 30, y = 10, 20, 30)
+        let mut nav = NavGraph::default();
+        let horiz: Vec<usize> = (0..7)
+            .map(|i| nav.add_rectangle(i as f32 * 10.0, 0.0, 10.0, 10.0))
+            .collect();
+        for w in horiz.windows(2) {
+            nav.add_edge(w[0], w[1], GuidePreference::NONE);
+        }
+        let stem: Vec<usize> = (1..=3)
+            .map(|j| nav.add_rectangle(30.0, j as f32 * 10.0, 10.0, 10.0))
+            .collect();
+        nav.add_edge(horiz[3], stem[0], GuidePreference::NONE);
+        for w in stem.windows(2) {
+            nav.add_edge(w[0], w[1], GuidePreference::NONE);
+        }
+        // 5 agents swapping across the T-junction:
+        // Agents 0,1 on left arm -> right arm; Agents 2,3 on right arm -> left arm;
+        // Agent 4 on stem -> left/right arm via junction.
+        let starts = vec![horiz[0], horiz[1], horiz[5], horiz[6], stem[2]];
+        let goals = vec![horiz[6], horiz[5], horiz[0], horiz[1], horiz[2]];
+        (nav, starts, goals)
+    }
+
+    fn assert_valid_collision_free(nav: &NavGraph, sol: &LaCAMSolution, starts: &[usize], goals: &[usize]) {
+        assert_eq!(sol.node_paths.first().unwrap().as_slice(), starts);
+        assert_eq!(sol.node_paths.last().unwrap().as_slice(), goals);
+        let n = starts.len();
+        for w in sol.node_paths.windows(2) {
+            let (prev, next) = (&w[0], &w[1]);
+            // Valid edges
+            for i in 0..n {
+                if prev[i] != next[i] {
+                    let allowed = nav.connections[prev[i]]
+                        .iter()
+                        .any(|&(nbr, g)| nbr == next[i] && g.is_traversable());
+                    assert!(allowed, "invalid move {} -> {} for agent {i}", prev[i], next[i]);
+                }
+            }
+            // No vertex or edge-swap collisions
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    assert_ne!(next[i], next[j], "vertex collision at {}", next[i]);
+                    assert!(
+                        !(prev[i] == next[j] && prev[j] == next[i]),
+                        "swap collision between agents {i} and {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_lacam_t_junction_dfs_shortens_path_and_anytime_no_ping_pong() {
+        let (nav, starts, goals) = build_t_junction_nav_graph();
+
+        // 1. Non-anytime DFS must still collapse winding paths via Dijkstra rewiring
+        let mut dfs_solver = LaCAMOverNavGraph::init(nav.clone(), DistanceMetric::Euclidean);
+        let dfs_sol = dfs_solver
+            .solve_nodes(&starts, &goals, 50_000, None, None, None)
+            .expect("DFS should solve 5-agent T-junction");
+        assert_valid_collision_free(&nav, &dfs_sol, &starts, &goals);
+        assert!(
+            dfs_sol.node_paths.len() <= 45,
+            "expected Dijkstra-rewired DFS path to collapse well below explored_configs ({}), got {} ticks",
+            dfs_sol.explored_configs,
+            dfs_sol.node_paths.len()
+        );
+
+        // 2. Anytime LaCAM* must not ping-pong before finding an initial solution
+        let mut anytime_solver = LaCAMOverNavGraph::init(nav.clone(), DistanceMetric::Euclidean);
+        let anytime_sol = anytime_solver
+            .solve_nodes(
+                &starts,
+                &goals,
+                50_000,
+                Some(Duration::from_millis(50)),
+                None,
+                None,
+            )
+            .expect("anytime LaCAM* should solve 5-agent T-junction without ping-ponging");
+        assert_valid_collision_free(&nav, &anytime_sol, &starts, &goals);
+        assert!(
+            anytime_sol.node_paths.len() <= dfs_sol.node_paths.len(),
+            "expected anytime LaCAM* ({} ticks) to be no longer than initial DFS ({} ticks)",
+            anytime_sol.node_paths.len(),
+            dfs_sol.node_paths.len()
         );
     }
 }
