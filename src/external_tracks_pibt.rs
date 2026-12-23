@@ -8,6 +8,7 @@ pub struct PiBTWithExternalTracks {
     other_agents: Vec<Vec<Vec<Option<usize>>>>,
     pub lookahead: usize,
     pub enforce_directionality: bool,
+    pub disallow_rotations: bool,
     // (x, y) -> list of track IDs that pass through this cell
     pos_to_tracks: Vec<Vec<Vec<usize>>>,
     // track_id -> set of valid directed edges (from_pos, to_pos)
@@ -26,6 +27,7 @@ impl PiBTWithExternalTracks {
             other_agents: vec![],
             lookahead: 0,
             enforce_directionality: false,
+            disallow_rotations: true,
             pos_to_tracks: vec![vec![vec![]; cols]; rows],
             track_edges: vec![],
             rng: StdRng::seed_from_u64(42),
@@ -206,6 +208,25 @@ impl PiBTWithExternalTracks {
         self.dist[for_agent][goal.0 as usize][goal.1 as usize]
     }
 
+    /// Returns true if `agent` moving into `next_agent`'s current cell at `time`
+    /// would close a directed cycle of simultaneous moves (a synchronous rotation).
+    fn creates_rotation_cycle(&self, agent: usize, next_agent: usize, time: usize) -> bool {
+        let mut cursor = next_agent;
+        let max_hops = self.q[time].len();
+        for _ in 0..max_hops {
+            let dest = self.q[time + 1][cursor];
+            if dest.0 < 0 || dest.1 < 0 || dest == self.q[time][cursor] {
+                return false;
+            }
+            match self.other_agents[time][dest.0 as usize][dest.1 as usize] {
+                Some(occupant) if occupant == agent => return true,
+                Some(occupant) => cursor = occupant,
+                None => return false,
+            }
+        }
+        true
+    }
+
     fn pibt(&mut self, agent: usize, time: usize, num_internal: usize) -> bool {
         let q_from = self.q[time][agent];
         let mut neighbors: smallvec::SmallVec<[(i64, i64); 5]> =
@@ -296,6 +317,14 @@ impl PiBTWithExternalTracks {
                     continue;
                 }
 
+                // Prevent closed-ring synchronous rotations (e.g. 4-cycles) that
+                // turn into deadlocking cycles in asynchronous ADG execution.
+                if self.disallow_rotations
+                    && self.creates_rotation_cycle(agent, agent_to_check, time)
+                {
+                    continue;
+                }
+
                 // If the agent hasn't planned its move yet
                 if other_agents_destination.0 < 0 && other_agents_destination.1 < 0 {
                     // Only push if it's an internal agent
@@ -331,5 +360,57 @@ impl PiBTWithExternalTracks {
         }
 
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_rotation_cycle(step_from: &[(i64, i64)], step_to: &[(i64, i64)]) -> bool {
+        let n = step_from.len();
+        for start in 0..n {
+            if step_to[start] == step_from[start] {
+                continue;
+            }
+            let mut cursor = start;
+            for _ in 0..n {
+                let target = step_to[cursor];
+                let Some(next) = (0..n).find(|&j| step_from[j] == target) else {
+                    break;
+                };
+                if next == start {
+                    return true;
+                }
+                if step_to[next] == step_from[next] {
+                    break;
+                }
+                cursor = next;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn disallow_rotations_prevents_cycles_in_2x2_and_dense_swap() {
+        // 3x3 grid with 4 agents arranged in a 2x2 ring rotating clockwise
+        let grid = vec![vec![0; 3]; 3];
+        let starts = vec![(0, 0), (0, 1), (1, 1), (1, 0)];
+        let ends = vec![(0, 1), (1, 1), (1, 0), (0, 0)];
+        let mut solver = PiBTWithExternalTracks::init(grid);
+        assert!(solver.disallow_rotations);
+        let plan = solver.solve(&starts, &ends, &vec![], 50).unwrap();
+        for t in 0..plan.len().saturating_sub(1) {
+            assert!(
+                !has_rotation_cycle(&plan[t], &plan[t + 1]),
+                "found synchronous rotation cycle at t={t}: {:?} -> {:?}",
+                plan[t],
+                plan[t + 1]
+            );
+        }
+        let last = plan.last().unwrap();
+        for (i, &(gx, gy)) in ends.iter().enumerate() {
+            assert_eq!(last[i], (gx as i64, gy as i64));
+        }
     }
 }
